@@ -1,0 +1,253 @@
+name: ARM64 iPad compatibility probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ios-probe.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Build unsigned iPadOS probe
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe-output"
+          cat > "$RUNNER_TEMP/build_probe.sh" <<'ARM64_BUILD_SCRIPT'
+          #!/usr/bin/env bash
+          # Build an original, game-free ARM64 iPadOS compatibility test.
+          # No credentials, provisioning profiles, game files, or device connections needed.
+          set -euo pipefail
+          PIN=4a7da07447e59f02491484c17e4b35543f50f3dd
+          OUT="$(cd "${1:-.}" && pwd -P)"
+          if [[ "$(uname -s)" != Darwin ]]; then
+            echo "This build needs macOS and a full Xcode installation." >&2
+            exit 1
+          fi
+          xcrun --sdk iphoneos --show-sdk-path
+          WORK="$(mktemp -d "${TMPDIR:-/tmp}/recomp-ios-probe.XXXXXXXX")"
+          echo "Build directory: $WORK"
+          # Keep the work directory for diagnosing failures. Nothing is installed globally.
+          git init -q "$WORK/kit"
+          cd "$WORK/kit"
+          git remote add origin https://github.com/veritr1x/recomp-kit.git
+          git fetch --depth 1 origin "$PIN"
+          git checkout --detach "$PIN"
+          [[ "$(git rev-parse HEAD)" = "$PIN" ]]
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tools/requirements-build.lock
+          export PATH="$PWD/.venv/bin:$PATH"
+          # Exercise the production translator on an original 16-byte x86 routine.
+          cat > tools/generate_arm64_probe.py <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path(__file__).resolve().parent / "recomp"))
+          import translate as T
+
+          BASE = 0x0D012000
+          CODE = bytes.fromhex("89 c8 83 f9 0a 72 05 83 c0 07 eb 03 83 e8 03 c3")
+          LISTING = """0d012000  MOV EAX,ECX
+          0d012002  CMP ECX,0xa
+          0d012005  JC 0x0d01200c
+          0d012007  ADD EAX,0x7
+          0d01200a  JMP 0x0d01200f
+          0d01200c  SUB EAX,0x3
+          0d01200f  RET
+          """
+          # Complete synthetic listing, with the same minimal image interface as the
+          # upstream instruction fixtures. No game image is opened or needed.
+          class Image:
+              base = end = size = 0
+              md = None
+              def insn_end(self, addr, mnem): return None
+              def rd32(self, va): return None
+              def rd8(self, va): return CODE[va - BASE] if BASE <= va < BASE + len(CODE) else None
+              def is_exec(self, va): return False
+              def relocated_pointers(self): return set()
+
+          class Opts:
+              eager_flags = False
+
+          tr = T.Translator(Image(), {BASE}, Opts())
+          fn = T.Function(BASE, "native_probe", len(CODE), T.parse_listing_text(LISTING))
+          fn.measure(Image())
+          tr.prepare(fn)
+          generated = "\n".join(tr.translate(fn))
+          assert "void fn_0d012000" in generated
+          # Link-only stub lacks the continuation lookup supplied by a real table.
+          # This function recognizes the single return address used by our test.
+          Path("host/sdl/arm64_probe_cpu.c").write_text(
+              '#include "x86.h"\n' + generated +
+              '\nint recomp_is_call_return(uint32_t target) { return target == 0x12345678u; }\n')
+          PY
+          python tools/generate_arm64_probe.py
+          cat > host/sdl/arm64_probe.cpp <<'CPP'
+          // Game-independent diagnostic. D3D9 triangle parameters adapted from the
+          // MIT-licensed recomp-kit host/tests/host_tests.cpp, copyright veritr1x 2026.
+          #include "../d3d_render.h"
+          #include "../gpu/gpu_factory.h"
+          #include "../../dx/host_d9.h"
+          #include "../../dx/d3d9_pipeline.h"
+          #include "../../runtime/memory.h"
+          #include "../../runtime/x86.h"
+          #include <SDL3/SDL.h>
+          #include <cstdio>
+          #include <cstring>
+
+          extern "C" void fn_0d012000(X86 *c);
+
+          static int cpu_probe() {
+              constexpr uint32_t ret = 0x12345678u;
+              constexpr uint32_t stack = GUEST_STACK_TOP - 64;
+              int passed = 0;
+              mem_init();
+              // 256 deterministic inputs cover each branch and wraparound cases.
+              for (uint32_t i = 0; i < 256; ++i) {
+                  const uint32_t in = i < 128 ? i : 0xffffffffu - (i - 128);
+                  X86 c{};
+                  c.r[R_ECX] = in;
+                  c.r[R_ESP] = stack;
+                  wr32(stack, ret);
+                  fn_0d012000(&c);
+                  const uint32_t expected = in < 10 ? in - 3u : in + 7u;
+                  if (c.r[R_EAX] == expected && c.r[R_ESP] == stack + 4 &&
+                      c.r[R_ECX] == in && c.eip == ret)
+                      ++passed;
+              }
+              mem_shutdown();
+              return passed;
+          }
+
+          static bool pixel_is(uint32_t texture, uint8_t red, uint8_t green, uint8_t blue) {
+              uint8_t pixels[8 * 8 * 4]{};
+              if (!host_d9_texture_read(texture, 0, 0, pixels, 8 * 4)) return false;
+              const uint8_t *p = pixels + (3 * 8 + 3) * 4;
+              return p[0] == blue && p[1] == green && p[2] == red;
+          }
+
+          void arm64_probe_show(gpu::Device *device) {
+              int cpu = cpu_probe();
+              bool metal = device && std::strcmp(gpu::default_backend_name(), "metal") == 0;
+              bool clear = false, shader = false;
+              if (metal && host_d9_use_device_for_test(device)) {
+                  const uint32_t rt_id = 91001;
+                  HostD9TextureDesc rt{rt_id, HOST_D9_TEX_2D, 8, 8, 1, 21,
+                                       HOST_D9_USAGE_RENDERTARGET, 0};
+                  host_d9_texture_define(&rt);
+                  HostD9Target target{};
+                  target.color[0] = {rt_id, 0, 0};
+                  const int32_t viewport[4] = {0, 0, 8, 8};
+                  // Clear to green then verify the actual read-back bytes.
+                  host_d9_clear(&target, viewport, 0, nullptr, 1, 0xff00ff00u, 1.0f, 0);
+                  clear = pixel_is(rt_id, 0, 255, 0);
+                  // D3D9 shader model 1.1: oPos=v0; oD0=c0; pixel r0=v0.
+                  const uint32_t vs[] = {0xfffe0101u, 0x0000001fu, 0x80000000u, 0x900f0000u,
+                      0x00000001u, 0xc00f0000u, 0x90e40000u, 0x00000001u, 0xd00f0000u,
+                      0xa0e40000u, 0x0000ffffu};
+                  const uint32_t ps[] = {0xffff0101u, 0x00000001u, 0x800f0000u, 0x90e40000u, 0x0000ffffu};
+                  const uint8_t decl[] = {0,0,0,0,2,0,0,0, 0xff,0,0,0,17,0,0,0};
+                  const float vertices[] = {-1,1,0.5f, 3,1,0.5f, -1,-3,0.5f};
+                  const float color[] = {1,0,0,1};
+                  D9Pipeline pipeline;
+                  pipeline.rs[7] = 0;  // depth disabled
+                  pipeline.rs[22] = 1; // no culling
+                  HostD9Draw d{};
+                  d.target = target;
+                  std::memcpy(d.viewport, viewport, sizeof viewport);
+                  d.depth_range[1] = 1.0f;
+                  d.vs = reinterpret_cast<const uint8_t *>(vs);
+                  d.vs_size = sizeof vs;
+                  d.ps = reinterpret_cast<const uint8_t *>(ps);
+                  d.ps_size = sizeof ps;
+                  d.vconst = color;
+                  d.vconst_count = 1;
+                  d.decl = decl;
+                  d.decl_size = sizeof decl;
+                  d.decl_id = 1;
+                  d.stream[0].stride = 3 * sizeof(float);
+                  d.inline_vertices = reinterpret_cast<const uint8_t *>(vertices);
+                  d.inline_bytes = sizeof vertices;
+                  d.primitive = 4; // triangle list
+                  d.primitive_count = 1;
+                  d.sampler_state = &pipeline.sampler_state[0][0];
+                  d.render_state = pipeline.rs;
+                  d.render_state_set = reinterpret_cast<const uint8_t *>(pipeline.rs_set);
+                  host_d9_draw(&d);
+                  shader = pixel_is(rt_id, 255, 0, 0);
+                  host_d9_texture_drop(rt_id);
+                  host_d9_use_device_for_test(nullptr);
+              }
+              char report[512];
+              std::snprintf(report, sizeof report,
+                  "Static x86 -> ARM64: %d/256\n"
+                  "Metal device: %s\n"
+                  "D3D9 clear/readback: %s\n"
+                  "D3D9 shader draw/readback: %s\n\n"
+                  "Game-free test. No TMNF executable or assets.\n"
+                  "Please screenshot these results before closing.",
+                  cpu, metal ? "PASS" : "FAIL", clear ? "PASS" : "FAIL", shader ? "PASS" : "FAIL");
+              SDL_Log("%s", report);
+              SDL_ShowSimpleMessageBox(
+                  cpu == 256 && clear && shader ? SDL_MESSAGEBOX_INFORMATION : SDL_MESSAGEBOX_WARNING,
+                  "ARM64 compatibility probe", report, nullptr);
+          }
+          CPP
+          # Precisely scoped change to the stub's entry point; original app continues to
+          # its no-game launcher after the result. Never modify a game-backed build.
+          python - <<'PY'
+          from pathlib import Path
+          def replace_once(path, before, after):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(before) == 1, f"upstream source changed: {p}"
+              p.write_text(s.replace(before, after))
+          replace_once("host/CMakeLists.txt",
+                       "  pop_link_sdl(recomp_app)\n",
+                       "  target_sources(recomp_app PRIVATE ${HOST}/sdl/arm64_probe.cpp ${HOST}/sdl/arm64_probe_cpu.c)\n"
+                       "  pop_link_sdl(recomp_app)\n")
+          # There is only one non-web occurrence of this exact main-path text.
+          replace_once("host/sdl/main.cpp",
+                       "    g_gpu = gpu::create_default_device();\n    if (!g_gpu) {\n        fprintf(stderr, RECOMP_APP_NAME \": no GPU device is available",
+                       "    g_gpu = gpu::create_default_device();\n    extern void arm64_probe_show(gpu::Device *);\n"
+                       "    arm64_probe_show(g_gpu.get());\n    if (!g_gpu) {\n        fprintf(stderr, RECOMP_APP_NAME \": no GPU device is available")
+          # Distinct name and bundle ID: don't collide with another installed stub.
+          p = Path("games/stub/game.toml")
+          s = p.read_text().replace('name = "Stub Game"', 'name = "ARM64 Probe"').replace(
+              'app_name = "StubRecomp"', 'app_name = "ARM64Probe"').replace(
+              'bundle_id = "dev.recompkit.stub"', 'bundle_id = "dev.recompkit.arm64probe"')
+          p.write_text(s)
+          PY
+          # Use upstream's supported build entry point. Video is deliberately disabled:
+          # neither test needs media decoding or external dylibs.
+          python -c 'from tools import build; build.configure("ios-stub", ["-DRECOMP_VIDEO=OFF"])'
+          python tools/build.py --target ios --stub --no-install
+          APP="$(find build/ios-stub -type d -name ARM64Probe.app -print -quit)"
+          [[ -n "$APP" && -f "$APP/Info.plist" && -f "$APP/ARM64Probe" ]]
+          # Check this is a device binary, not a simulator binary, and that arm64 is present.
+          ARCHS="$(xcrun lipo -archs "$APP/ARM64Probe")"
+          [[ " $ARCHS " == *" arm64 "* ]]
+          xcrun vtool -show-build "$APP/ARM64Probe" | tee "$OUT/ARM64Probe-build-info.txt"
+          grep -Eq 'platform[[:space:]]+(IOS|2)[[:space:]]*$' "$OUT/ARM64Probe-build-info.txt"
+          # Include notices for the modified upstream source.
+          cp LICENSE "$APP/recomp-kit-LICENSE.txt"
+          cp NOTICE "$APP/recomp-kit-NOTICE.txt"
+          mkdir -p "$WORK/package/Payload"
+          ditto "$APP" "$WORK/package/Payload/ARM64Probe.app"
+          IPA="$OUT/ARM64Probe.ipa"
+          [[ ! -e "$IPA" ]] || { echo "Refusing to overwrite $IPA" >&2; exit 1; }
+          (cd "$WORK/package" && zip -qry "$IPA" Payload)
+          unzip -tq "$IPA"
+          printf '\nUnsigned IPA: %s\n' "$IPA"
+          echo "Install using SideStore; run normally, without enabling JIT."
+          ARM64_BUILD_SCRIPT
+          bash "$RUNNER_TEMP/build_probe.sh" "$RUNNER_TEMP/probe-output" 2>&1 | tee "$RUNNER_TEMP/probe-output/build.log"
+      - name: Upload IPA and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ARM64-iPad-probe
+          path: ${{ runner.temp }}/probe-output/
+          if-no-files-found: error
+          retention-days: 7
